@@ -1,0 +1,58 @@
+name: Publish signed Android APK
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+concurrency:
+  group: public-android-release
+  queue: max
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify package, signing identity and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v([1-9][0-9]{0,4})\.([0-9]{1,2})\.([0-9]{1,2})$ ]]
+          code=$((10#${BASH_REMATCH[1]}*10000 + 10#${BASH_REMATCH[2]}*100 + 10#${BASH_REMATCH[3]}))
+          version=${GITHUB_REF_NAME#v}
+          apk="LanguageTree-$version.apk"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          test -x "$tools/apksigner" || sdkmanager "build-tools;36.0.0"
+          cert=843d302d7a3e637f01bbe1f35a24ca23c2038a31cc2792be74d54e4cbe45ee46
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/signature"
+          test "$(awk '/certificate SHA-256 digest:/ {print $NF}' "$RUNNER_TEMP/signature")" = "$cert"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/package"
+          grep -Fq "package: name='app.languagetree' versionCode='$code' versionName='$version'" "$RUNNER_TEMP/package"
+          ! grep -q application-debuggable "$RUNNER_TEMP/package" || exit 1
+          sha256sum "$apk" | cmp - "$apk.sha256"
+          echo "APK=$apk" >> "$GITHUB_ENV"
+          echo "CERT=$cert" >> "$GITHUB_ENV"
+      - name: Publish after verifying uploaded bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          notes=$(printf 'app.languagetree\nAPK SHA-256 %s\nCertificate SHA-256 %s' "$(cut -d' ' -f1 "$APK.sha256")" "$CERT")
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --draft --title "LanguageTree ${tag#v}" --notes "$notes"
+          fi
+          if [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]]; then
+            gh release upload "$tag" "$APK" "$APK.sha256" --clobber
+          fi
+          gh release download "$tag" --dir "$RUNNER_TEMP/check"
+          cmp "$APK" "$RUNNER_TEMP/check/$APK"
+          cmp "$APK.sha256" "$RUNNER_TEMP/check/$APK.sha256"
+          test "$(ls -A "$RUNNER_TEMP/check" | wc -l)" = 2
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]]; then
+            newest=$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)
+            gh release edit "$tag" --draft=false --latest="$([[ "$newest" == "$tag" ]] && echo true || echo false)"
+          fi
